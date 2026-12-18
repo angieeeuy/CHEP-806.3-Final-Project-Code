@@ -1,0 +1,295 @@
+---
+title: "FinalProject_CHEP806.3_Uy.A"
+output:
+  pdf_document: default
+  html_document: default
+date: "2026-12-17"
+---
+
+```{r}
+#Loading the Data
+library(readxl)
+library(nlme)
+
+data <- read_excel("C:/Users/angel/Downloads/New folder/RMD Files/MYOPIA.xlsx")
+
+View(data)
+```
+
+```{r}
+path <- "C:/Users/angel/Downloads/New folder/RMD Files/MYOPIA.xlsx"
+
+sheets <- excel_sheets(path)
+data <- lapply(sheets, function(s) read_excel(path, sheet = s, na = c("Myopia Variables", "NA", "X")))
+names(data) <- sheets
+
+View(data[["Myopia Variables"]])
+
+lapply(data, names)
+
+myopia_raw <-read_excel(path, sheet = "Myopia Variables", skip =1, na = c("","NA","X"))
+```
+
+```{r}
+library(emmeans)
+library(dplyr)
+library(tidyr)
+
+#Changing the format to long format
+
+wide <- myopia_raw %>%
+  filter(!is.na(Eye)) %>%                       
+  fill(ID, Treatment, .direction = "down") %>%  
+  transmute(
+    ID = factor(ID), Eye = factor(Eye),
+    Treatment = factor(Treatment, levels = c("SV", "DIMS", "PAL")),
+    SE_0 = SE,      AL_0 = AL,
+    SE_6 = `6SE`,   AL_6 = `6AL`,
+    SE_12 = `12SE`, AL_12 = `12AL`,
+    SE_18 = `18SE`, AL_18 = `18AL`
+  )
+    
+long <- wide %>%
+pivot_longer(cols = matches("^(SE|AL)_"),
+                 names_to = c(".value", "month"), names_sep = "_") %>%
+    mutate(time = as.numeric(month),                     
+           years = time / 12,
+           month = factor(paste0("M", month), levels = c("M0", "M6", "M12", "M18")),
+       Followup = as.numeric(month)) %>%                
+    group_by(ID, Eye) %>%
+    mutate(AL0 = AL[month == "M0"], SE0 = SE[month == "M0"]) %>%   
+    ungroup() %>%
+    mutate(AL0_c = AL0 - mean(AL0[month == "M0"]),                
+           SE0_c = SE0 - mean(SE0[month == "M0"])) %>%
+    arrange(ID, month)
+
+dim(long)
+dim(wide)
+```
+Baseline AL and SE by Group
+```{r}
+
+#Means
+
+OD_long <- long %>%
+  filter(Eye == "OD")
+
+#Baseline Characteristics BY Group
+
+OD_long %>%
+  filter(month == "M0") %>%
+  group_by(Treatment) %>%
+  summarise(n = n(),
+            mean_AL = mean(AL), sd_AL = sd(AL),
+            mean_SE = mean(SE), sd_SE = sd(SE),
+            .groups = "drop")
+
+OD_long %>%
+  group_by(Treatment, month) %>%
+  summarise(n_AL = sum(!is.na(AL)), mean_AL = mean(AL, na.rm = TRUE), sd_AL = sd(AL, na.rm = TRUE),
+            n_SE = sum(!is.na(SE)), mean_SE = mean(SE, na.rm = TRUE), sd_SE = sd(SE, na.rm = TRUE),
+            .groups = "drop")
+```
+
+```{r}
+#Data Plot of the differences for each and by the means
+
+library(ggplot2)
+
+ggplot(OD_long,aes (month, AL - AL0,
+                 group = interaction(ID,Eye),
+                 color = Treatment)) +
+  geom_line(alpha = 0.5, na.rm = TRUE) +
+  geom_smooth(aes(group = Treatment), method = "lm", se = FALSE, na.rm = TRUE) +
+  labs(x = "months", y = "Change in axial length (mm)")
+
+ggplot(OD_long,aes (month, SE - SE0,
+                 group = interaction(ID,Eye),
+                 color = Treatment)) +
+  geom_line(alpha = 0.5, na.rm = TRUE) +
+  geom_smooth(aes(group = Treatment), method = "lm", se = FALSE, na.rm = TRUE) +
+  labs(x = "months", y = "Change in spherical equivalent (D)")
+
+```
+LMM for Axial Length
+```{r}
+library(lme4)
+library(lmerTest)
+
+# Unadjusted Model
+al_un <- lmer(AL ~ years * Treatment + (1 + years | ID),
+              data = OD_long, REML = TRUE)
+
+# Adjusted for baseline AL only
+al_adj <- lmer(AL ~ years * Treatment + AL0_c * years +
+                 (1 + years | ID),
+               data = OD_long, REML = TRUE)
+
+# Random-intercept-only model
+al_ri <- update(al_adj, . ~ . - (1 + years | ID) + (1 | ID))
+anova(al_ri, al_adj, refit = FALSE)
+
+# Sensitivity: Random-slope-only model
+al_rs <- lmer(AL ~ years * Treatment + AL0_c * years +
+                (0 + years | ID),
+              data = OD_long, REML = TRUE)
+
+rates_al_rs <- emtrends(al_rs, ~ Treatment, var = "years")
+rates_al_rs
+
+# Tukey-adjusted comparisons for sensitivity model
+summary(
+  pairs(rates_al_rs, reverse = TRUE),
+  infer = c(TRUE, TRUE),
+  adjust = "tukey"
+)
+
+# Omnibus test for primary adjusted model
+anova(al_adj, ddf = "Kenward-Roger")
+
+# Check singular fit
+isSingular(al_adj)
+VarCorr(al_adj)
+```
+```{r}
+#For outlier child (ID = 15)
+
+OD_long %>%
+  filter(!is.na(AL)) %>%
+  group_by(ID, Treatment) %>%
+  summarise(max_change = max(AL - AL0), .groups = "drop") %>%
+  arrange(desc(max_change)) %>%
+  head(3)
+
+# Refit adjusted model excluding ID 15
+al_sens <- update(al_adj, data = filter(OD_long, ID != "15"))
+
+# Estimate annual progression rates
+rates_al_sens <- emtrends(al_sens, ~ Treatment, var = "years")
+rates_al_sens
+
+# Tukey-adjusted pairwise comparisons with 95% CI and p-values
+summary(
+  pairs(rates_al_sens, reverse = TRUE),
+  infer = c(TRUE, TRUE),
+  adjust = "tukey"
+)
+```
+
+Looking at Rates of Change Per Group
+```{r}
+# Rate of change (mm/year) per group
+rates_al <- emtrends(al_adj, ~ Treatment, var = "years")
+rates_al
+
+# All pairwise comparisons
+al_pairs <- pairs(rates_al, reverse = TRUE)
+
+summary(al_pairs, infer = c(TRUE, TRUE), adjust = "tukey")
+
+# Percentage change relative to SV
+
+sv_rate_al <- summary(rates_al)$years.trend[1]
+
+# Extract Tukey-adjusted comparisons and confidence intervals
+pct_al <- as.data.frame(
+  summary(al_pairs, infer = c(TRUE, TRUE), adjust = "tukey")
+)
+
+# Keep only comparisons against SV
+pct_al <- pct_al[grepl("- SV$", pct_al$contrast), ]
+
+# Calculate percentage differences
+pct_al$pct_diff <- 100 * pct_al$estimate / sv_rate_al
+pct_al$pct_lower <- 100 * pct_al$lower.CL / sv_rate_al
+pct_al$pct_upper <- 100 * pct_al$upper.CL / sv_rate_al
+
+pct_al[, c("contrast", "estimate", "pct_diff",
+           "pct_lower", "pct_upper")]
+
+# Unadjusted rates, for comparison
+rates_al_un <- emtrends(al_un, ~ Treatment, var = "years")
+rates_al_un
+
+# Tukey-adjusted comparisons for unadjusted model
+summary(
+  pairs(rates_al_un, reverse = TRUE),
+  infer = c(TRUE, TRUE),
+  adjust = "tukey"
+)
+```
+
+For Spherical Equivalent
+```{r}
+library(lme4)
+
+se_un  <- lmer(SE ~ years * Treatment + (1 + years | ID), data = OD_long, REML = TRUE)
+
+# Adjusted for baseline SE only
+se_adj <- lmer(SE ~ years * Treatment + SE0_c * years + (1 + years | ID),
+               data = OD_long, REML = TRUE)
+
+# Random slope 
+se_ri <- update(se_adj, . ~ . - (1 + years | ID) + (1 | ID))
+anova(se_ri, se_adj, refit = FALSE)
+
+#sensitivbity
+se_rs <- lmer(SE ~ years * Treatment + SE0_c * years + (0 + years | ID),
+              data = OD_long, REML = TRUE)
+rates_se_rs <- emtrends(se_rs, ~ Treatment, var = "years")
+rates_se_rs
+summary(pairs(rates_se_rs), infer = c(TRUE, TRUE))
+
+anova(se_adj, ddf = "Kenward-Roger")
+
+#Singular Fit Check
+isSingular(se_adj); VarCorr(se_adj)
+```
+
+```{r}
+# Primary adjusted SE model
+rates_se <- emtrends(se_adj, ~ Treatment, var = "years")
+rates_se
+
+# Pairwise comparisons
+se_pairs <- pairs(rates_se, reverse = TRUE)
+
+summary(
+  se_pairs,
+  infer = c(TRUE, TRUE),
+  adjust = "tukey"
+)
+
+# Percentage change relative to SV
+sv_rate_se <- subset(
+  as.data.frame(summary(rates_se)),
+  Treatment == "SV"
+)$years.trend
+
+pct_se <- as.data.frame(
+  summary(se_pairs, infer = c(TRUE, TRUE), adjust = "tukey")
+)
+
+pct_se <- pct_se[grepl("- SV$", pct_se$contrast), ]
+pct_se$pct_diff <- 100 * pct_se$estimate / abs(sv_rate_se)
+pct_se[, c("contrast", "estimate", "pct_diff")]
+```
+
+```{r}
+#Looking at the Residuals using QQ Plot
+
+diag_lmm <- function(m, label) {
+  print(plot(m, main = paste(label, "- residuals vs fitted")))
+  par(mfrow = c(1, 3))
+  qqnorm(resid(m), main = paste(label, "- residuals")); qqline(resid(m))
+  re <- ranef(m)$ID
+  qqnorm(re[, 1], main = paste(label, "- random intercepts")); qqline(re[, 1])
+  qqnorm(re[, 2], main = paste(label, "- random slopes"));     qqline(re[, 2])
+  par(mfrow = c(1, 1))
+}
+
+diag_lmm(al_adj, "AL")
+diag_lmm(se_adj, "SE")
+```
+ 
+ 
